@@ -16,7 +16,9 @@ Inspired by Wendler et al. (2024), *"Do Llamas Work in English? On the Latent La
 - `results/`: `summary.csv`, tokenizer statistics, per-word arrays, and top-5 decoded token tables.
 - `NOTES.md`: Dated experiment log, setup details, results, and limitations.
 
-## Setup (Google Colab G4 Runtime — RTX PRO 6000 Blackwell 96GB)
+## Setup (Google Colab)
+
+Designed for Google Colab G4 (`RTX PRO 6000 Blackwell`, 96GB) in native mixed precision, with automatic CPU+GPU `bfloat16` dequantized fallback when `--allow-non-blackwell` is passed (tested on Colab `T4 High-RAM` with `transformers==5.24.1`).
 
 ```bash
 pip install -r requirements.txt
@@ -26,5 +28,13 @@ pip install -r requirements.txt
 
 ```bash
 python run.py --passes 1-5 --direction es-fr
-python run.py --passes 1-5 --direction es-ca
+python run.py --passes 1-5 --direction es-fr,es-ca
+python run.py --model thinkingmachines/Inkling-2-Mini --passes 3 --direction es-fr,es-ca
 ```
+
+Pass `--allow-non-blackwell` to run on `< 32 GB` / non-Blackwell GPUs (e.g. Colab T4 High-RAM with `batch_size=8`).
+
+## Key Findings
+
+- **Latent English surge at Coda entry (`coda_L19`–`L21`)**: On `thinkingmachines/TML-d24-varloop-research` (`P=1..5`), prelude and looped-core logit-lens decoding stays near `0%` (`<= 1.9%`), then spikes sharply to **`67.1%–67.8%` English (`es-fr`)** and **`64.1%–64.9%` English (`es-ca`)** at **`coda_L19`** before translating to `91%–94%` French/Catalan in `L22–L24` (`96.0%–96.7%` final accuracy). The row-norm rescaled `lm_head` control matches standard curves within `<= 0.0004`.
+- **Varloop (`P=1..5`) vs. fixed-`P=3` (`Inkling-2-Mini`)**: `TML-d24-varloop-research` already solves coda-lens after Pass 1 (`93.3%` fr / `91.0%` ca), whereas `Inkling-2-Mini` refines progressively across passes (`57.4% -> 62.9% -> 93.7%` on `es-fr`; `42.0% -> 52.7% -> 90.9%` on `es-ca`) and peaks at `70.4%` (`es-fr`) / `60.4%` (`es-ca`) English at `coda_L19`. See [NOTES.md](NOTES.md) and [results/summary.csv](results/summary.csv).

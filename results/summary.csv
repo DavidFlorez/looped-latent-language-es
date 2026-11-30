@@ -1,0 +1,25 @@
+model,direction,P,lens_variant,final_accuracy,peak_en_logit_prob,peak_en_logit_where,peak_en_coda_prob,peak_en_coda_pass,first_pass_tgt_gt_en_coda,final_tgt_prob,final_en_prob,final_es_prob,elapsed_sec_total_batch
+TML-d24-varloop-research,es-fr,1,standard,0.96,0.6772,visit_19 (coda_L19),0.0007,1,1,0.9327,0.0007,0.1101,1103.8
+TML-d24-varloop-research,es-fr,1,norm_control,0.96,0.677,visit_19 (coda_L19),0.0007,1,1,0.9326,0.0007,0.1102,1103.8
+TML-d24-varloop-research,es-fr,2,standard,0.9667,0.6711,visit_31 (coda_L19),0.0007,1,1,0.9386,0.0003,0.1098,1103.8
+TML-d24-varloop-research,es-fr,2,norm_control,0.9667,0.6713,visit_31 (coda_L19),0.0007,1,1,0.9387,0.0003,0.1099,1103.8
+TML-d24-varloop-research,es-fr,3,standard,0.96,0.6768,visit_43 (coda_L19),0.0007,1,1,0.939,0.0003,0.1101,1103.8
+TML-d24-varloop-research,es-fr,3,norm_control,0.96,0.677,visit_43 (coda_L19),0.0007,1,1,0.9389,0.0003,0.1101,1103.8
+TML-d24-varloop-research,es-fr,4,standard,0.96,0.6776,visit_55 (coda_L19),0.0007,1,1,0.9396,0.0003,0.1097,1103.8
+TML-d24-varloop-research,es-fr,4,norm_control,0.96,0.6775,visit_55 (coda_L19),0.0007,1,1,0.9397,0.0003,0.1097,1103.8
+TML-d24-varloop-research,es-fr,5,standard,0.96,0.6731,visit_67 (coda_L19),0.0007,1,1,0.9384,0.0003,0.1098,1103.8
+TML-d24-varloop-research,es-fr,5,norm_control,0.96,0.6731,visit_67 (coda_L19),0.0007,1,1,0.9384,0.0003,0.1098,1103.8
+TML-d24-varloop-research,es-ca,1,standard,0.9667,0.6465,visit_19 (coda_L19),0.0012,1,1,0.9101,0.0012,0.2668,1099.5
+TML-d24-varloop-research,es-ca,1,norm_control,0.9667,0.6464,visit_19 (coda_L19),0.0012,1,1,0.9101,0.0012,0.2668,1099.5
+TML-d24-varloop-research,es-ca,2,standard,0.96,0.6413,visit_31 (coda_L19),0.0015,2,1,0.9108,0.0015,0.2562,1099.5
+TML-d24-varloop-research,es-ca,2,norm_control,0.96,0.6411,visit_31 (coda_L19),0.0015,2,1,0.9109,0.0015,0.2562,1099.5
+TML-d24-varloop-research,es-ca,3,standard,0.96,0.6494,visit_43 (coda_L19),0.0015,2,1,0.9161,0.0013,0.2558,1099.5
+TML-d24-varloop-research,es-ca,3,norm_control,0.96,0.6493,visit_43 (coda_L19),0.0015,2,1,0.9161,0.0013,0.2558,1099.5
+TML-d24-varloop-research,es-ca,4,standard,0.96,0.6457,visit_55 (coda_L19),0.0015,2,1,0.9215,0.0009,0.2583,1099.5
+TML-d24-varloop-research,es-ca,4,norm_control,0.96,0.6458,visit_55 (coda_L19),0.0015,2,1,0.9215,0.0009,0.2581,1099.5
+TML-d24-varloop-research,es-ca,5,standard,0.96,0.6451,visit_67 (coda_L19),0.0015,2,1,0.922,0.001,0.2586,1099.5
+TML-d24-varloop-research,es-ca,5,norm_control,0.96,0.6451,visit_67 (coda_L19),0.0015,2,1,0.9219,0.0011,0.2586,1099.5
+Inkling-2-Mini,es-fr,3,standard,0.9667,0.7038,visit_43 (coda_L19),0.031,2,1,0.9365,0.0005,0.1126,625.7
+Inkling-2-Mini,es-fr,3,norm_control,0.9667,0.7042,visit_43 (coda_L19),0.0311,2,1,0.9364,0.0005,0.1126,625.7
+Inkling-2-Mini,es-ca,3,standard,0.96,0.6037,visit_43 (coda_L19),0.0114,1,1,0.909,0.0021,0.2626,631.7
+Inkling-2-Mini,es-ca,3,norm_control,0.96,0.604,visit_43 (coda_L19),0.0115,1,1,0.9091,0.0021,0.2626,631.7

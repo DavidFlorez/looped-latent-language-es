@@ -1,0 +1,6 @@
+model,vocab_size,lang,total_words,single_token_no_space,single_token_with_space,single_token_either,pct_single_either,mean_tokens_no_space,mean_tokens_with_space
+thinkingmachines/TML-d24-varloop-research,200058,es,150,71,53,75,50.0,1.59,1.75
+thinkingmachines/TML-d24-varloop-research,200058,ca,150,58,36,59,39.3,1.77,2.0
+thinkingmachines/TML-d24-varloop-research,200058,fr,150,93,69,93,62.0,1.45,1.65
+thinkingmachines/TML-d24-varloop-research,200058,en,150,138,110,138,92.0,1.09,1.29
+thinkingmachines/TML-d24-varloop-research,200058,zh,150,58,0,58,38.7,1.63,2.63
