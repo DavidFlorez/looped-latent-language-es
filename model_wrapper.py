@@ -174,14 +174,46 @@ class LoopedInklingWrapper:
         normed = self.lm.norm(mixed[:, -1, :].to(norm_dev)).to(out_dtype)
         return normed.to(self.head_device)
 
+    @staticmethod
+    def _to_dev(tensor: torch.Tensor | None, dev: torch.device) -> torch.Tensor | None:
+        return None if tensor is None else tensor.to(dev)
+
+    def _call_layer(
+        self,
+        decoder_layer,
+        hidden_states: torch.Tensor,
+        block_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        causal_mask_mapping: dict[str, torch.Tensor | None],
+        relative_distance_mapping: dict[str, torch.Tensor | None],
+        messages: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one decoder layer on its execution device and update block_states if boundary."""
+        ldev = _module_device(decoder_layer, hidden_states.device)
+        attn_type = decoder_layer.attention_type
+        pos_args = (hidden_states.to(ldev), block_states.to(ldev))
+        if messages is not None:
+            pos_args = (*pos_args, messages.to(ldev))
+        new_h = decoder_layer(
+            *pos_args,
+            attention_mask=self._to_dev(causal_mask_mapping.get(attn_type), ldev),
+            relative_distance=self._to_dev(relative_distance_mapping.get(attn_type), ldev),
+            conv_mask=self._to_dev(causal_mask_mapping.get("linear_attention"), ldev),
+            cache=None,
+            position_ids=position_ids.to(ldev),
+        )
+        if decoder_layer.is_block_boundary:
+            block_states = torch.cat([block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2)
+        return new_h, block_states
+
     @torch.inference_mode()
     def run_coda(
         self,
         hidden_states: torch.Tensor,
         block_states: torch.Tensor,
         position_ids: torch.Tensor,
-        causal_mask_mapping: dict[str, torch.Tensor],
-        relative_distance_mapping: dict[str, torch.Tensor],
+        causal_mask_mapping: dict[str, torch.Tensor | None],
+        relative_distance_mapping: dict[str, torch.Tensor | None],
         out_dtype: torch.dtype,
         record_visits: bool = True,
     ) -> tuple[torch.Tensor, list[tuple[str, torch.Tensor]]]:
@@ -192,19 +224,9 @@ class LoopedInklingWrapper:
 
         for rel_idx, decoder_layer in enumerate(self.lm.layers[self.loop_end :]):
             layer_1idx = self.loop_end + rel_idx + 1
-            ldev = _module_device(decoder_layer, coda_h.device)
-            new_h = decoder_layer(
-                coda_h.to(ldev),
-                coda_b.to(ldev),
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type].to(ldev),
-                relative_distance=relative_distance_mapping[decoder_layer.attention_type].to(ldev),
-                conv_mask=causal_mask_mapping["linear_attention"].to(ldev),
-                cache=None,
-                position_ids=position_ids.to(ldev),
+            coda_h, coda_b = self._call_layer(
+                decoder_layer, coda_h, coda_b, position_ids, causal_mask_mapping, relative_distance_mapping
             )
-            if decoder_layer.is_block_boundary:
-                coda_b = torch.cat([coda_b.to(coda_h.device), coda_h.unsqueeze(-2)], dim=-2)
-            coda_h = new_h
             if record_visits:
                 normed = self._readout_last_token_normed(coda_b, coda_h, out_dtype)
                 coda_visits.append((f"coda_L{layer_1idx}", normed))
@@ -242,19 +264,9 @@ class LoopedInklingWrapper:
 
         # Prelude (layers 1..6 -> indices 0..5)
         for idx, decoder_layer in enumerate(self.lm.layers[: self.loop_start]):
-            ldev = _module_device(decoder_layer, hidden_states.device)
-            new_h = decoder_layer(
-                hidden_states.to(ldev),
-                block_states.to(ldev),
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type].to(ldev),
-                relative_distance=relative_distance_mapping[decoder_layer.attention_type].to(ldev),
-                conv_mask=causal_mask_mapping["linear_attention"].to(ldev),
-                cache=None,
-                position_ids=position_ids.to(ldev),
+            hidden_states, block_states = self._call_layer(
+                decoder_layer, hidden_states, block_states, position_ids, causal_mask_mapping, relative_distance_mapping
             )
-            if decoder_layer.is_block_boundary:
-                block_states = torch.cat([block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2)
-            hidden_states = new_h
             prefix_labels.append(f"prelude_L{idx + 1}")
             prefix_normed.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
 
@@ -283,19 +295,9 @@ class LoopedInklingWrapper:
         # Pass 1 through Core (layers 7..18 -> indices 6..17)
         for rel_idx, decoder_layer in enumerate(self.lm.layers[self.loop_start : self.loop_end]):
             layer_1idx = self.loop_start + rel_idx + 1
-            ldev = _module_device(decoder_layer, hidden_states.device)
-            new_h = decoder_layer(
-                hidden_states.to(ldev),
-                block_states.to(ldev),
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type].to(ldev),
-                relative_distance=relative_distance_mapping[decoder_layer.attention_type].to(ldev),
-                conv_mask=causal_mask_mapping["linear_attention"].to(ldev),
-                cache=None,
-                position_ids=position_ids.to(ldev),
+            hidden_states, block_states = self._call_layer(
+                decoder_layer, hidden_states, block_states, position_ids, causal_mask_mapping, relative_distance_mapping
             )
-            if decoder_layer.is_block_boundary:
-                block_states = torch.cat([block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2)
-            hidden_states = new_h
             prefix_labels.append(f"pass1_L{layer_1idx}")
             prefix_normed.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
 
@@ -311,20 +313,15 @@ class LoopedInklingWrapper:
             for loop_layer_idx, decoder_layer in enumerate(self.lm.layers[self.loop_start : self.loop_end]):
                 layer_1idx = self.loop_start + loop_layer_idx + 1
                 messages = self.lm.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
-                ldev = _module_device(decoder_layer, hidden_states.device)
-                new_h = decoder_layer(
-                    hidden_states.to(ldev),
-                    block_states.to(ldev),
-                    messages.to(ldev),
-                    attention_mask=causal_mask_mapping[decoder_layer.attention_type].to(ldev),
-                    relative_distance=relative_distance_mapping[decoder_layer.attention_type].to(ldev),
-                    conv_mask=causal_mask_mapping["linear_attention"].to(ldev),
-                    cache=None,
-                    position_ids=position_ids.to(ldev),
+                hidden_states, block_states = self._call_layer(
+                    decoder_layer,
+                    hidden_states,
+                    block_states,
+                    position_ids,
+                    causal_mask_mapping,
+                    relative_distance_mapping,
+                    messages=messages,
                 )
-                if decoder_layer.is_block_boundary:
-                    block_states = torch.cat([block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2)
-                hidden_states = new_h
                 prefix_labels.append(f"pass{loop_idx + 1}_L{layer_1idx}")
                 prefix_normed.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
 
