@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
@@ -83,7 +84,14 @@ def get_prefix_token_ids(word: str, piece_to_ids: dict[str, list[int]]) -> list[
     return sorted(found_ids)
 
 
-def format_token_piece(tid: int, tokenizer, id_to_piece: dict[int, str], anchor_ids: list[int], anchor_text: str, special_ids: set[int]) -> str:
+def format_token_piece(
+    tid: int,
+    tokenizer,
+    id_to_piece: dict[int, str],
+    anchor_ids: list[int],
+    anchor_text: str,
+    special_ids: set[int],
+) -> str:
     """Decode a single token ID preserving leading space."""
     if tid in id_to_piece:
         return id_to_piece[tid]
@@ -142,138 +150,189 @@ class PassEvalResult:
     final_accuracy: float
     final_accuracy_ctrl: float
     top5_records: list[dict[str, Any]]
+    elapsed_sec: float = 0.0
 
 
 @torch.inference_mode()
-def evaluate_for_passes(
+def evaluate_passes_batched(
     wrapper: LoopedInklingWrapper,
     tokenizer,
     model_id: str,
     df: pd.DataFrame,
     direction: str,
-    num_passes: int,
+    passes_list: list[int],
     piece_to_ids: dict[str, list[int]],
+    batch_size: int = 15,
     num_shots: int = 5,
     seed: int = 42,
     example_words: tuple[str, ...] = ("perro", "manzana", "libro"),
-) -> PassEvalResult:
-    """Evaluate final accuracy, coda-lens after each pass p<=P, logit-lens across visits, and control."""
+) -> dict[int, PassEvalResult]:
+    """Evaluate all P in `passes_list` simultaneously from batched `max(passes_list)` runs."""
     norm_dir = normalize_direction(direction)
     src_lang, tgt_lang = parse_direction(norm_dir)
-    device = wrapper.device
+    max_p = max(passes_list)
     n_words = len(df)
-    n_visits = 6 + 12 * num_passes + 6
+    head_dev = wrapper.head_device
 
-    logit_probs_std = np.zeros((n_words, n_visits, 3), dtype=np.float32)
-    logit_probs_ctrl = np.zeros((n_words, n_visits, 3), dtype=np.float32)
-    coda_probs_std = np.zeros((n_words, num_passes, 3), dtype=np.float32)
-    coda_probs_ctrl = np.zeros((n_words, num_passes, 3), dtype=np.float32)
+    prompts = [build_few_shot_prompt(df, idx, norm_dir, num_shots=num_shots, seed=seed) for idx in range(n_words)]
+
+    # Preallocate per-P containers
+    logit_std_map: dict[int, np.ndarray] = {}
+    logit_ctrl_map: dict[int, np.ndarray] = {}
+    coda_std_map: dict[int, np.ndarray] = {}
+    coda_ctrl_map: dict[int, np.ndarray] = {}
+    hits_std = {p: 0 for p in passes_list}
+    hits_ctrl = {p: 0 for p in passes_list}
+    top5_map: dict[int, list[dict[str, Any]]] = {p: [] for p in passes_list}
+    visit_labels_map: dict[int, list[str]] = {}
+    coda_labels_map: dict[int, list[str]] = {p: [f"after_pass{k}" for k in range(1, p + 1)] for p in passes_list}
+
+    for p in passes_list:
+        n_visits = 6 + 12 * p + 6
+        logit_std_map[p] = np.zeros((n_words, n_visits, 3), dtype=np.float32)
+        logit_ctrl_map[p] = np.zeros((n_words, n_visits, 3), dtype=np.float32)
+        coda_std_map[p] = np.zeros((n_words, p, 3), dtype=np.float32)
+        coda_ctrl_map[p] = np.zeros((n_words, p, 3), dtype=np.float32)
+
+    # Precompute prefix token IDs per word
+    word_tids: list[dict[str, list[int]]] = []
+    for idx in range(n_words):
+        row = df.iloc[idx]
+        word_tids.append(
+            {
+                "tgt": get_prefix_token_ids(row[tgt_lang], piece_to_ids),
+                "en": get_prefix_token_ids(row["en"], piece_to_ids),
+                "es": get_prefix_token_ids(row[src_lang], piece_to_ids),
+            }
+        )
 
     id_to_piece = {tid: piece for piece, tids in piece_to_ids.items() for tid in tids}
     anchor_ids = tokenizer.encode("Hello", add_special_tokens=False)
     anchor_text = tokenizer.decode(anchor_ids, clean_up_tokenization_spaces=False)
     special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
-
     example_set = set(example_words)
-    top1_hits_std = 0
-    top1_hits_ctrl = 0
-    top5_records: list[dict[str, Any]] = []
-    visit_labels: list[str] = []
-    coda_pass_labels: list[str] = []
 
-    for idx in tqdm(range(n_words), desc=f"{model_id.split('/')[-1]} [{norm_dir}] P={num_passes}"):
-        row = df.iloc[idx]
-        prompt = build_few_shot_prompt(df, idx, norm_dir, num_shots=num_shots, seed=seed)
+    # Sort indices by prompt length to minimize left-padding overhead
+    order = sorted(range(n_words), key=lambda i: len(prompts[i]))
+    t_start = time.time()
 
-        # Raw text tokenization without chat template
-        inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(device)
-        traces = wrapper.forward_with_traces(inputs["input_ids"], num_passes=num_passes)
+    for b0 in tqdm(range(0, n_words, batch_size), desc=f"{model_id.split('/')[-1]} [{norm_dir}] P=1..{max_p}"):
+        batch_indices = order[b0 : b0 + batch_size]
+        batch_prompts = [prompts[i] for i in batch_indices]
 
-        if idx == 0:
-            visit_labels = traces.visit_labels
-            coda_pass_labels = traces.coda_pass_labels
-            assert len(visit_labels) == n_visits, f"Expected {n_visits} visits, got {len(visit_labels)}"
+        if len(batch_prompts) == 1:
+            enc = tokenizer(batch_prompts[0], return_tensors="pt", add_special_tokens=True)
+            attn_mask = None
+        else:
+            enc = tokenizer(batch_prompts, return_tensors="pt", padding=True, add_special_tokens=True)
+            attn_mask = enc["attention_mask"]
 
-        # Project all visits + all coda-pass states in two batched matmuls (std & ctrl)
-        all_normed = torch.cat([traces.visit_hidden_normed, traces.coda_hidden_normed], dim=0)
-        logits_std = wrapper.compute_logits(all_normed, control=False)
-        logits_ctrl = wrapper.compute_logits(all_normed, control=True)
+        traces = wrapper.forward_with_traces(
+            input_ids=enc["input_ids"],
+            num_passes=max_p,
+            attention_mask=attn_mask,
+            record_coda_all_passes=True,
+        )
 
-        probs_std = torch.softmax(logits_std, dim=-1)
-        probs_ctrl = torch.softmax(logits_ctrl, dim=-1)
+        # Compute coda probs once for all passes 1..max_p: shape (B, max_p, V)
+        coda_logits_std = wrapper.compute_logits(traces.coda_hidden_normed, control=False)
+        coda_logits_ctrl = wrapper.compute_logits(traces.coda_hidden_normed, control=True)
+        coda_p_std_all = torch.softmax(coda_logits_std, dim=-1)
+        coda_p_ctrl_all = torch.softmax(coda_logits_ctrl, dim=-1)
 
-        p_visit_std = probs_std[:n_visits]
-        p_coda_std = probs_std[n_visits:]
-        p_visit_ctrl = probs_ctrl[:n_visits]
-        p_coda_ctrl = probs_ctrl[n_visits:]
+        # Unique visits: prelude (6) + core passes (12 * max_p) + coda_1..max_p (6 * max_p)
+        # Project unique visit hidden states once per P (coda_L19..L24 differ per P, prefix is shared)
+        prefix_len = 6 + 12 * max_p
+        prefix_normed = traces.visit_hidden_by_pass[max_p][:, :prefix_len, :]  # (B, prefix_len, D)
+        prefix_p_std = torch.softmax(wrapper.compute_logits(prefix_normed, control=False), dim=-1)
+        prefix_p_ctrl = torch.softmax(wrapper.compute_logits(prefix_normed, control=True), dim=-1)
 
-        # Prefix token IDs for [target, english, spanish]
-        tids_map = {
-            "tgt": get_prefix_token_ids(row[tgt_lang], piece_to_ids),
-            "en": get_prefix_token_ids(row["en"], piece_to_ids),
-            "es": get_prefix_token_ids(row[src_lang], piece_to_ids),
-        }
-        for k_i, k_name in enumerate(("tgt", "en", "es")):
-            tids = tids_map[k_name]
-            if tids:
-                t_idx = torch.tensor(tids, dtype=torch.long, device=device)
-                logit_probs_std[idx, :, k_i] = p_visit_std[:, t_idx].sum(dim=-1).cpu().numpy()
-                logit_probs_ctrl[idx, :, k_i] = p_visit_ctrl[:, t_idx].sum(dim=-1).cpu().numpy()
-                coda_probs_std[idx, :, k_i] = p_coda_std[:, t_idx].sum(dim=-1).cpu().numpy()
-                coda_probs_ctrl[idx, :, k_i] = p_coda_ctrl[:, t_idx].sum(dim=-1).cpu().numpy()
+        for p in passes_list:
+            if p not in visit_labels_map:
+                visit_labels_map[p] = traces.visit_labels_by_pass[p]
 
-        tgt_set = set(tids_map["tgt"])
-        top1_std = int(traces.final_logits.argmax().item())
-        top1_ctrl = int(logits_ctrl[-1].argmax().item())
-        if top1_std in tgt_set:
-            top1_hits_std += 1
-        if top1_ctrl in tgt_set:
-            top1_hits_ctrl += 1
+            p_prefix_len = 6 + 12 * p
+            coda_visits_normed = traces.visit_hidden_by_pass[p][:, p_prefix_len:, :]  # (B, 6, D)
+            coda_v_std = torch.softmax(wrapper.compute_logits(coda_visits_normed, control=False), dim=-1)
+            coda_v_ctrl = torch.softmax(wrapper.compute_logits(coda_visits_normed, control=True), dim=-1)
 
-        if row["es"] in example_set:
-            # Record top-5 decoded tokens for coda-lens after each pass + final
-            for p_i, stage_lbl in enumerate(coda_pass_labels):
-                vals, ids = torch.topk(p_coda_std[p_i], k=5)
-                top5 = [
-                    (
-                        repr(format_token_piece(int(tid), tokenizer, id_to_piece, anchor_ids, anchor_text, special_ids)),
-                        float(val),
-                    )
-                    for val, tid in zip(vals.cpu().tolist(), ids.cpu().tolist())
-                ]
-                top5_records.append(
-                    {
-                        "model": model_id,
-                        "direction": norm_dir,
-                        "P": num_passes,
-                        "es_word": row["es"],
-                        "tgt_word": row[tgt_lang],
-                        "en_word": row["en"],
-                        "stage": f"P{num_passes}_{stage_lbl}",
-                        "top5": top5,
-                    }
-                )
+            visit_p_std = torch.cat([prefix_p_std[:, :p_prefix_len, :], coda_v_std], dim=1)  # (B, 6+12p+6, V)
+            visit_p_ctrl = torch.cat([prefix_p_ctrl[:, :p_prefix_len, :], coda_v_ctrl], dim=1)
 
-    return PassEvalResult(
-        model_id=model_id,
-        direction=norm_dir,
-        num_passes=num_passes,
-        src_lang=src_lang,
-        tgt_lang=tgt_lang,
-        visit_labels=visit_labels,
-        coda_pass_labels=coda_pass_labels,
-        logit_probs_std=logit_probs_std,
-        logit_probs_ctrl=logit_probs_ctrl,
-        coda_probs_std=coda_probs_std,
-        coda_probs_ctrl=coda_probs_ctrl,
-        final_accuracy=top1_hits_std / n_words,
-        final_accuracy_ctrl=top1_hits_ctrl / n_words,
-        top5_records=top5_records,
-    )
+            for local_b, orig_idx in enumerate(batch_indices):
+                tids_map = word_tids[orig_idx]
+                for k_i, k_name in enumerate(("tgt", "en", "es")):
+                    tids = tids_map[k_name]
+                    if tids:
+                        t_idx = torch.tensor(tids, dtype=torch.long, device=head_dev)
+                        logit_std_map[p][orig_idx, :, k_i] = visit_p_std[local_b, :, t_idx].sum(dim=-1).cpu().numpy()
+                        logit_ctrl_map[p][orig_idx, :, k_i] = visit_p_ctrl[local_b, :, t_idx].sum(dim=-1).cpu().numpy()
+                        coda_std_map[p][orig_idx, :, k_i] = coda_p_std_all[local_b, :p, t_idx].sum(dim=-1).cpu().numpy()
+                        coda_ctrl_map[p][orig_idx, :, k_i] = coda_p_ctrl_all[local_b, :p, t_idx].sum(dim=-1).cpu().numpy()
+
+                tgt_set = set(tids_map["tgt"])
+                top1_std = int(coda_logits_std[local_b, p - 1].argmax().item())
+                top1_ctrl = int(coda_logits_ctrl[local_b, p - 1].argmax().item())
+                if top1_std in tgt_set:
+                    hits_std[p] += 1
+                if top1_ctrl in tgt_set:
+                    hits_ctrl[p] += 1
+
+                row = df.iloc[orig_idx]
+                if row["es"] in example_set:
+                    for pass_i in range(p):
+                        vals, ids = torch.topk(coda_p_std_all[local_b, pass_i], k=5)
+                        top5 = [
+                            (
+                                repr(format_token_piece(int(tid), tokenizer, id_to_piece, anchor_ids, anchor_text, special_ids)),
+                                float(val),
+                            )
+                            for val, tid in zip(vals.cpu().tolist(), ids.cpu().tolist())
+                        ]
+                        top5_map[p].append(
+                            {
+                                "model": model_id,
+                                "direction": norm_dir,
+                                "P": p,
+                                "es_word": row["es"],
+                                "tgt_word": row[tgt_lang],
+                                "en_word": row["en"],
+                                "stage": f"P{p}_after_pass{pass_i + 1}",
+                                "top5": top5,
+                            }
+                        )
+
+        del enc, traces, coda_logits_std, coda_logits_ctrl, coda_p_std_all, coda_p_ctrl_all
+        del prefix_p_std, prefix_p_ctrl
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    total_elapsed = time.time() - t_start
+    results: dict[int, PassEvalResult] = {}
+    for p in passes_list:
+        results[p] = PassEvalResult(
+            model_id=model_id,
+            direction=norm_dir,
+            num_passes=p,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+            visit_labels=visit_labels_map[p],
+            coda_pass_labels=coda_labels_map[p],
+            logit_probs_std=logit_std_map[p],
+            logit_probs_ctrl=logit_ctrl_map[p],
+            coda_probs_std=coda_std_map[p],
+            coda_probs_ctrl=coda_ctrl_map[p],
+            final_accuracy=hits_std[p] / n_words,
+            final_accuracy_ctrl=hits_ctrl[p] / n_words,
+            top5_records=top5_map[p],
+            elapsed_sec=total_elapsed,
+        )
+    return results
 
 
-def summarize_result(res: PassEvalResult, elapsed_sec: float) -> list[dict[str, Any]]:
+def summarize_result(res: PassEvalResult, elapsed_sec: float | None = None) -> list[dict[str, Any]]:
     """Produce summary rows (standard and control) for summary.csv."""
+    sec = res.elapsed_sec if elapsed_sec is None else elapsed_sec
     rows = []
     for lens_variant, lp, cp, acc in [
         ("standard", res.logit_probs_std, res.coda_probs_std, res.final_accuracy),
@@ -310,7 +369,7 @@ def summarize_result(res: PassEvalResult, elapsed_sec: float) -> list[dict[str, 
                 "final_tgt_prob": round(float(mean_cp[-1, 0]), 4),
                 "final_en_prob": round(float(mean_cp[-1, 1]), 4),
                 "final_es_prob": round(float(mean_cp[-1, 2]), 4),
-                "elapsed_sec": round(elapsed_sec, 1),
+                "elapsed_sec_total_batch": round(sec, 1),
             }
         )
     return rows

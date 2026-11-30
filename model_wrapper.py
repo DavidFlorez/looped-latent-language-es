@@ -19,13 +19,16 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 
 @dataclass
 class LoopedForwardOutputs:
-    """Outputs from a single forward pass with per-visit logit-lens and per-pass coda-lens."""
+    """Outputs from a batched or single forward pass across P passes.
 
-    final_logits: torch.Tensor  # (V,) float32 on wrapper output device
-    visit_labels: list[str]
-    visit_hidden_normed: torch.Tensor  # (n_visits, D)
-    coda_pass_labels: list[str]
-    coda_hidden_normed: torch.Tensor  # (P, D)
+    All hidden-state tensors hold only the last prompt token `[:, -1, :]`.
+    """
+
+    final_logits: torch.Tensor  # (B, V) float32
+    visit_labels_by_pass: dict[int, list[str]]  # P -> list of 6 + 12*P + 6 visit labels
+    visit_hidden_by_pass: dict[int, torch.Tensor]  # P -> (B, n_visits, D)
+    coda_pass_labels: list[str]  # ['after_pass1', ..., f'after_pass{max_P}']
+    coda_hidden_normed: torch.Tensor  # (B, max_P, D)
 
 
 def load_looped_model_and_tokenizer(
@@ -36,6 +39,10 @@ def load_looped_model_and_tokenizer(
 ):
     """Load an Inkling2Loop multimodal model at native/bf16 precision without extra quantization."""
     tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token)
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+
     load_kwargs: dict[str, Any] = {
         "token": hf_token,
         "dtype": torch.bfloat16,
@@ -107,7 +114,12 @@ class LoopedInklingWrapper:
         return _module_device(self.lm_head, self.device)
 
     def _build_masks(self, inputs_embeds: torch.Tensor, attention_mask: torch.Tensor | None):
-        position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+        if attention_mask is not None:
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids = position_ids.masked_fill(attention_mask == 0, 0).to(inputs_embeds.device)
+        else:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+
         mask_kwargs = {
             "config": self.config,
             "inputs_embeds": inputs_embeds,
@@ -132,12 +144,12 @@ class LoopedInklingWrapper:
         hidden_states: torch.Tensor,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Mix active + completed blocks via lm.final_input, norm, and slice last token."""
+        """Mix active + completed blocks via lm.final_input, norm, and slice last token -> (B, D)."""
         fi_dev = _module_device(self.lm.final_input, hidden_states.device)
         mixed = self.lm.final_input(block_states.to(fi_dev), hidden_states.to(fi_dev))[0]
         norm_dev = _module_device(self.lm.norm, fi_dev)
         normed = self.lm.norm(mixed[:, -1, :].to(norm_dev)).to(out_dtype)
-        return normed.squeeze(0).to(self.head_device)
+        return normed.to(self.head_device)
 
     @torch.inference_mode()
     def run_coda(
@@ -148,9 +160,9 @@ class LoopedInklingWrapper:
         causal_mask_mapping: dict[str, torch.Tensor],
         relative_distance_mapping: dict[str, torch.Tensor],
         out_dtype: torch.dtype,
-        record_visits: bool = False,
+        record_visits: bool = True,
     ) -> tuple[torch.Tensor, list[tuple[str, torch.Tensor]]]:
-        """Run coda layers (19..24) from end-of-pass state; return final normed last-token state."""
+        """Run coda layers (19..24) from end-of-pass state; return (B, D) final state and visits."""
         coda_h = hidden_states
         coda_b = block_states
         coda_visits: list[tuple[str, torch.Tensor]] = []
@@ -174,7 +186,7 @@ class LoopedInklingWrapper:
                 normed = self._readout_last_token_normed(coda_b, coda_h, out_dtype)
                 coda_visits.append((f"coda_L{layer_1idx}", normed))
 
-        final_normed = self._readout_last_token_normed(coda_b, coda_h, out_dtype)
+        final_normed = coda_visits[-1][1] if record_visits else self._readout_last_token_normed(coda_b, coda_h, out_dtype)
         return final_normed, coda_visits
 
     @torch.inference_mode()
@@ -183,8 +195,9 @@ class LoopedInklingWrapper:
         input_ids: torch.Tensor,
         num_passes: int | None = None,
         attention_mask: torch.Tensor | None = None,
+        record_coda_all_passes: bool = True,
     ) -> LoopedForwardOutputs:
-        """Run full forward pass, recording all prelude/core/coda visits and per-pass coda-lens."""
+        """Run forward pass up to `num_passes`, returning exact per-P traces for all p=1..num_passes."""
         if num_passes is None:
             num_passes = int(self.config.loop_num_passes)
 
@@ -197,10 +210,12 @@ class LoopedInklingWrapper:
         hidden_states = inputs_embeds
         block_states = inputs_embeds.new_zeros(*inputs_embeds.shape[:-1], 0, inputs_embeds.shape[-1])
 
-        visit_labels: list[str] = []
-        visit_normed_list: list[torch.Tensor] = []
+        prefix_labels: list[str] = []
+        prefix_normed: list[torch.Tensor] = []  # each (B, D)
         coda_pass_labels: list[str] = []
-        coda_normed_list: list[torch.Tensor] = []
+        coda_normed_list: list[torch.Tensor] = []  # each (B, D)
+        visit_labels_by_pass: dict[int, list[str]] = {}
+        visit_hidden_by_pass: dict[int, torch.Tensor] = {}
 
         # Prelude (layers 1..6 -> indices 0..5)
         for idx, decoder_layer in enumerate(self.lm.layers[: self.loop_start]):
@@ -217,11 +232,30 @@ class LoopedInklingWrapper:
             if decoder_layer.is_block_boundary:
                 block_states = torch.cat([block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2)
             hidden_states = new_h
-            visit_labels.append(f"prelude_L{idx + 1}")
-            visit_normed_list.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
+            prefix_labels.append(f"prelude_L{idx + 1}")
+            prefix_normed.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
 
         pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
         num_pre_loop_blocks = pre_loop_block_states.shape[-2]
+
+        def _record_pass_coda(p_num: int, h_end: torch.Tensor, b_end: torch.Tensor):
+            need_coda_visits = record_coda_all_passes or (p_num == num_passes)
+            coda_final, coda_visits = self.run_coda(
+                h_end,
+                b_end,
+                position_ids,
+                causal_mask_mapping,
+                relative_distance_mapping,
+                out_dtype,
+                record_visits=need_coda_visits,
+            )
+            coda_pass_labels.append(f"after_pass{p_num}")
+            coda_normed_list.append(coda_final)
+            if need_coda_visits:
+                v_labels = list(prefix_labels) + [lbl for lbl, _ in coda_visits]
+                v_tensors = list(prefix_normed) + [vec for _, vec in coda_visits]
+                visit_labels_by_pass[p_num] = v_labels
+                visit_hidden_by_pass[p_num] = torch.stack(v_tensors, dim=1)  # (B, n_visits, D)
 
         # Pass 1 through Core (layers 7..18 -> indices 6..17)
         for rel_idx, decoder_layer in enumerate(self.lm.layers[self.loop_start : self.loop_end]):
@@ -239,28 +273,12 @@ class LoopedInklingWrapper:
             if decoder_layer.is_block_boundary:
                 block_states = torch.cat([block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2)
             hidden_states = new_h
-            visit_labels.append(f"pass1_L{layer_1idx}")
-            visit_normed_list.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
+            prefix_labels.append(f"pass1_L{layer_1idx}")
+            prefix_normed.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
 
-        # Coda-lens after Pass 1 (if P == 1, also records coda visit trace)
-        is_last = num_passes == 1
-        coda_p1, coda_visits = self.run_coda(
-            hidden_states,
-            block_states,
-            position_ids,
-            causal_mask_mapping,
-            relative_distance_mapping,
-            out_dtype,
-            record_visits=is_last,
-        )
-        coda_pass_labels.append("after_pass1")
-        coda_normed_list.append(coda_p1)
-        if is_last:
-            for lbl, vec in coda_visits:
-                visit_labels.append(lbl)
-                visit_normed_list.append(vec)
+        _record_pass_coda(1, hidden_states, block_states)
 
-        # Passes 2..P through Core
+        # Passes 2..num_passes through Core
         msg_dev = _module_device(self.lm.message_input, hidden_states.device)
         for loop_idx in range(1, num_passes):
             previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :].to(msg_dev)
@@ -284,38 +302,23 @@ class LoopedInklingWrapper:
                 if decoder_layer.is_block_boundary:
                     block_states = torch.cat([block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2)
                 hidden_states = new_h
-                visit_labels.append(f"pass{loop_idx + 1}_L{layer_1idx}")
-                visit_normed_list.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
+                prefix_labels.append(f"pass{loop_idx + 1}_L{layer_1idx}")
+                prefix_normed.append(self._readout_last_token_normed(block_states, hidden_states, out_dtype))
 
-            is_last = (loop_idx + 1) == num_passes
-            coda_p, coda_visits = self.run_coda(
-                hidden_states,
-                block_states,
-                position_ids,
-                causal_mask_mapping,
-                relative_distance_mapping,
-                out_dtype,
-                record_visits=is_last,
-            )
-            coda_pass_labels.append(f"after_pass{loop_idx + 1}")
-            coda_normed_list.append(coda_p)
-            if is_last:
-                for lbl, vec in coda_visits:
-                    visit_labels.append(lbl)
-                    visit_normed_list.append(vec)
+            _record_pass_coda(loop_idx + 1, hidden_states, block_states)
 
-        final_logits = self.compute_logits(coda_normed_list[-1].unsqueeze(0), control=False).squeeze(0)
+        final_logits = self.compute_logits(coda_normed_list[-1], control=False)
         return LoopedForwardOutputs(
             final_logits=final_logits,
-            visit_labels=visit_labels,
-            visit_hidden_normed=torch.stack(visit_normed_list, dim=0),
+            visit_labels_by_pass=visit_labels_by_pass,
+            visit_hidden_by_pass=visit_hidden_by_pass,
             coda_pass_labels=coda_pass_labels,
-            coda_hidden_normed=torch.stack(coda_normed_list, dim=0),
+            coda_hidden_normed=torch.stack(coda_normed_list, dim=1),  # (B, num_passes, D)
         )
 
     @torch.inference_mode()
     def compute_logits(self, normed_states: torch.Tensor, control: bool = False) -> torch.Tensor:
-        """Project normed hidden states (N, D) to softcapped vocab logits (N, V) in float32."""
+        """Project normed hidden states (..., D) to softcapped vocab logits (..., V) in float32."""
         normed_states = normed_states.to(self.head_device)
         if not control:
             logits = self.lm_head(normed_states).float()
@@ -333,11 +336,15 @@ class LoopedInklingWrapper:
         prev_p = self.config.loop_num_passes
         self.config.loop_num_passes = num_passes
         try:
-            native_out = self.model(input_ids=input_ids.to(self.device), use_cache=False)
-            native_logits = native_out.logits[0, -1, :].float().to(self.head_device)
+            native_out = self.model(input_ids=input_ids.to(self.device), use_cache=False, logits_to_keep=1)
+            native_logits = native_out.logits[:, -1, :].float().to(self.head_device)
         finally:
             self.config.loop_num_passes = prev_p
 
-        trace_out = self.forward_with_traces(input_ids=input_ids, num_passes=num_passes)
+        trace_out = self.forward_with_traces(
+            input_ids=input_ids,
+            num_passes=num_passes,
+            record_coda_all_passes=False,
+        )
         max_abs_diff = float((trace_out.final_logits - native_logits).abs().max().item())
         return max_abs_diff
