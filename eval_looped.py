@@ -17,19 +17,11 @@ from prompts import ALL_LANGS, build_few_shot_prompt, normalize_direction, parse
 
 
 def get_hf_token() -> str | None:
-    """Resolve optional HF_TOKEN from environment or Colab userdata."""
+    """Resolve optional HF_TOKEN from environment or local HF token cache."""
     for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_HUB_TOKEN"):
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
-    try:
-        from google.colab import userdata  # type: ignore
-
-        val = userdata.get("HF_TOKEN")
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    except Exception:
-        pass
     try:
         from huggingface_hub import get_token
 
