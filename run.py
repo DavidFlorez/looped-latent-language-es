@@ -81,7 +81,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Test latent English in looped transformers.")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="HF model ID")
     parser.add_argument("--passes", default="1-5", help="Pass counts, e.g. '1-5' or '3'")
-    parser.add_argument("--direction", default="es-fr", help="Translation direction: es-fr or es-ca")
+    parser.add_argument("--direction", default="es-fr", help="Translation direction(s): es-fr, es-ca, es-fr,es-ca, or all")
     parser.add_argument("--data", default="data/words.csv", help="Path to words.csv")
     parser.add_argument("--out-dir", default=".", help="Project root for results/ and figures/")
     parser.add_argument("--batch-size", type=int, default=15, help="Prompt batch size")
@@ -94,8 +94,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    norm_dir = normalize_direction(args.direction)
-    _, tgt_lang = parse_direction(norm_dir)
+    raw_dirs = ["es-fr", "es-ca"] if args.direction.strip().lower() == "all" else [d.strip() for d in args.direction.split(",") if d.strip()]
+    directions = [normalize_direction(d) for d in raw_dirs]
     passes_list = parse_passes_arg(args.passes)
     out_root = Path(args.out_dir)
     results_dir = out_root / "results"
@@ -137,93 +137,96 @@ def main() -> None:
             print(f"[Verify] Wrapper vs native (P={p}) max_abs_diff: {diff_p:.8e}")
             assert diff_p < 1e-2, f"Wrapper mismatch at P={p}: {diff_p}"
 
-    t_eval = time.time()
-    results_by_p = evaluate_passes_batched(
-        wrapper=wrapper,
-        tokenizer=tokenizer,
-        model_id=args.model,
-        df=df,
-        direction=norm_dir,
-        passes_list=passes_list,
-        piece_to_ids=piece_to_ids,
-        batch_size=args.batch_size,
-    )
-    total_eval_sec = time.time() - t_eval
-    print(f"[Timing] {model_short} {norm_dir} passes={passes_list} finished in {total_eval_sec:.1f}s")
+    summary_path = results_dir / "summary.csv"
+    merged_df = pd.read_csv(summary_path) if summary_path.exists() else pd.DataFrame()
 
-    coda_by_p: dict[int, dict[str, np.ndarray]] = {}
-    all_summary_rows: list[dict] = []
-    all_top5_records: list[dict] = []
-
-    for p in passes_list:
-        res = results_by_p[p]
-        print(
-            f"[Done] {model_short} {norm_dir} P={p}: "
-            f"acc={res.final_accuracy:.3f} (ctrl={res.final_accuracy_ctrl:.3f})"
+    for norm_dir in directions:
+        _, tgt_lang = parse_direction(norm_dir)
+        t_eval = time.time()
+        results_by_p = evaluate_passes_batched(
+            wrapper=wrapper,
+            tokenizer=tokenizer,
+            model_id=args.model,
+            df=df,
+            direction=norm_dir,
+            passes_list=passes_list,
+            piece_to_ids=piece_to_ids,
+            batch_size=args.batch_size,
         )
+        total_eval_sec = time.time() - t_eval
+        print(f"[Timing] {model_short} {norm_dir} passes={passes_list} finished in {total_eval_sec:.1f}s")
 
-        np.savez_compressed(
-            results_dir / f"probs_{model_short}_{norm_dir}_P{p}.npz",
-            logit_probs_std=res.logit_probs_std,
-            logit_probs_ctrl=res.logit_probs_ctrl,
-            coda_probs_std=res.coda_probs_std,
-            coda_probs_ctrl=res.coda_probs_ctrl,
-            visit_labels=np.array(res.visit_labels),
-            coda_pass_labels=np.array(res.coda_pass_labels),
-        )
+        coda_by_p: dict[int, dict[str, np.ndarray]] = {}
+        all_summary_rows: list[dict] = []
+        all_top5_records: list[dict] = []
 
-        plot_logit_lens_per_p(
-            probs_std=res.logit_probs_std,
-            probs_ctrl=res.logit_probs_ctrl,
+        for p in passes_list:
+            res = results_by_p[p]
+            print(
+                f"[Done] {model_short} {norm_dir} P={p}: "
+                f"acc={res.final_accuracy:.3f} (ctrl={res.final_accuracy_ctrl:.3f})"
+            )
+
+            np.savez_compressed(
+                results_dir / f"probs_{model_short}_{norm_dir}_P{p}.npz",
+                logit_probs_std=res.logit_probs_std,
+                logit_probs_ctrl=res.logit_probs_ctrl,
+                coda_probs_std=res.coda_probs_std,
+                coda_probs_ctrl=res.coda_probs_ctrl,
+                visit_labels=np.array(res.visit_labels),
+                coda_pass_labels=np.array(res.coda_pass_labels),
+            )
+
+            plot_logit_lens_per_p(
+                probs_std=res.logit_probs_std,
+                probs_ctrl=res.logit_probs_ctrl,
+                keys=["tgt", "en", "es"],
+                direction=norm_dir,
+                num_passes=p,
+                target_lang=tgt_lang,
+                out_path=figures_dir / f"logit_lens_{model_short}_{norm_dir}_P{p}.png",
+                model_label=model_short,
+            )
+
+            coda_by_p[p] = {"std": res.coda_probs_std, "ctrl": res.coda_probs_ctrl}
+            all_summary_rows.extend(summarize_result(res, total_eval_sec))
+            all_top5_records.extend(res.top5_records)
+
+        plot_coda_lens_by_pass(
+            coda_by_p=coda_by_p,
             keys=["tgt", "en", "es"],
             direction=norm_dir,
-            num_passes=p,
             target_lang=tgt_lang,
-            out_path=figures_dir / f"logit_lens_{model_short}_{norm_dir}_P{p}.png",
+            out_path=figures_dir / f"coda_lens_by_pass_{model_short}_{norm_dir}.png",
             model_label=model_short,
         )
 
-        coda_by_p[p] = {"std": res.coda_probs_std, "ctrl": res.coda_probs_ctrl}
-        all_summary_rows.extend(summarize_result(res, total_eval_sec))
-        all_top5_records.extend(res.top5_records)
-
-    plot_coda_lens_by_pass(
-        coda_by_p=coda_by_p,
-        keys=["tgt", "en", "es"],
-        direction=norm_dir,
-        target_lang=tgt_lang,
-        out_path=figures_dir / f"coda_lens_by_pass_{model_short}_{norm_dir}.png",
-        model_label=model_short,
-    )
-
-    table_p = 3 if 3 in passes_list else max(passes_list)
-    table_recs = [r for r in all_top5_records if r["P"] == table_p]
-    plot_top5_examples_table(
-        records=table_recs,
-        direction=norm_dir,
-        out_path=figures_dir / f"top5_examples_{model_short}_{norm_dir}.png",
-        model_label=model_short,
-    )
-    pd.DataFrame(all_top5_records).to_json(
-        results_dir / f"top5_examples_{model_short}_{norm_dir}.json", orient="records", indent=2
-    )
-
-    summary_path = results_dir / "summary.csv"
-    new_df = pd.DataFrame(all_summary_rows)
-    if summary_path.exists():
-        old_df = pd.read_csv(summary_path)
-        mask = ~(
-            (old_df["model"] == model_short)
-            & (old_df["direction"] == norm_dir)
-            & (old_df["P"].isin(passes_list))
+        table_p = 3 if 3 in passes_list else max(passes_list)
+        table_recs = [r for r in all_top5_records if r["P"] == table_p]
+        plot_top5_examples_table(
+            records=table_recs,
+            direction=norm_dir,
+            out_path=figures_dir / f"top5_examples_{model_short}_{norm_dir}.png",
+            model_label=model_short,
         )
-        merged_df = pd.concat([old_df[mask], new_df], ignore_index=True)
-    else:
-        merged_df = new_df
-    merged_df.to_csv(summary_path, index=False)
+        pd.DataFrame(all_top5_records).to_json(
+            results_dir / f"top5_examples_{model_short}_{norm_dir}.json", orient="records", indent=2
+        )
 
-    std_df = merged_df[merged_df["lens_variant"] == "standard"]
-    plot_accuracy_vs_p(std_df, figures_dir / "accuracy_vs_P.png")
+        new_df = pd.DataFrame(all_summary_rows)
+        if not merged_df.empty:
+            mask = ~(
+                (merged_df["model"] == model_short)
+                & (merged_df["direction"] == norm_dir)
+                & (merged_df["P"].isin(passes_list))
+            )
+            merged_df = pd.concat([merged_df[mask], new_df], ignore_index=True)
+        else:
+            merged_df = new_df
+        merged_df.to_csv(summary_path, index=False)
+
+        std_df = merged_df[merged_df["lens_variant"] == "standard"]
+        plot_accuracy_vs_p(std_df, figures_dir / "accuracy_vs_P.png")
 
 
 if __name__ == "__main__":
