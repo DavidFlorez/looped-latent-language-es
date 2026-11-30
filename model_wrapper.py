@@ -89,12 +89,32 @@ class LoopedInklingWrapper:
         self.loop_end: int = int(self.config.loop_layer_index_end)
         self.num_hidden_layers: int = int(self.config.num_hidden_layers)
 
-        # Precompute row-norm rescaled lm_head weight for the norm-control lens
+        # Precompute row-norm rescaled lm_head weight for the norm-control lens.
+        # Under accelerate CPU offload, lm_head.weight sits on 'meta' while its tensor
+        # lives in lm_head._hf_hook.weights_map['weight'].
         with torch.no_grad():
             lm_dev = _module_device(self.lm_head, torch.device("cpu"))
-            if self.lm_head.weight.device.type == "meta":
-                raise RuntimeError("lm_head.weight was offloaded to meta/disk; keep lm_head on CPU or GPU.")
-            w = self.lm_head.weight.detach().float()
+            w_param = self.lm_head.weight
+            offloaded_to_cpu = False
+            if w_param.device.type != "meta":
+                w_raw = w_param.detach()
+            else:
+                hook = getattr(self.lm_head, "_hf_hook", None)
+                wmap = getattr(hook, "weights_map", None) if hook is not None else None
+                w_raw = None
+                if wmap is not None:
+                    if "weight" in wmap:
+                        w_raw = wmap["weight"].detach()
+                    else:
+                        for k in wmap.keys():
+                            if str(k).endswith("weight"):
+                                w_raw = wmap[k].detach()
+                                break
+                if w_raw is None or w_raw.device.type == "meta":
+                    raise RuntimeError("lm_head.weight was offloaded to meta/disk; keep lm_head in CPU RAM or GPU.")
+                offloaded_to_cpu = True
+
+            w = w_raw.float()
             row_norms = w.norm(dim=-1, keepdim=True)
             mean_norm = row_norms.mean()
             self.row_norm_stats = {
@@ -103,7 +123,10 @@ class LoopedInklingWrapper:
                 "min_norm": float(row_norms.min().item()),
                 "max_norm": float(row_norms.max().item()),
             }
-            self.w_ctrl = (w * (mean_norm / row_norms.clamp(min=1e-12))).to(lm_dev)
+            w_ctrl = w * (mean_norm / row_norms.clamp(min=1e-12))
+            # Keep w_ctrl on CPU if lm_head itself is CPU-offloaded (avoids holding 2GB fp32 in VRAM).
+            ctrl_dev = torch.device("cpu") if offloaded_to_cpu else lm_dev
+            self.w_ctrl = w_ctrl.to(ctrl_dev)
 
     @property
     def device(self) -> torch.device:
@@ -319,11 +342,17 @@ class LoopedInklingWrapper:
     @torch.inference_mode()
     def compute_logits(self, normed_states: torch.Tensor, control: bool = False) -> torch.Tensor:
         """Project normed hidden states (..., D) to softcapped vocab logits (..., V) in float32."""
-        normed_states = normed_states.to(self.head_device)
+        head_dev = self.head_device
+        normed_states = normed_states.to(head_dev)
         if not control:
             logits = self.lm_head(normed_states).float()
         else:
-            logits = F.linear(normed_states.float(), self.w_ctrl)
+            x_f = normed_states.float()
+            if self.w_ctrl.device == head_dev:
+                logits = F.linear(x_f, self.w_ctrl)
+            else:
+                chunks = [F.linear(x_f, w_chunk.to(head_dev)) for w_chunk in self.w_ctrl.split(50_000, dim=0)]
+                logits = torch.cat(chunks, dim=-1)
         return self.logit_softcap(logits)
 
     @torch.inference_mode()
