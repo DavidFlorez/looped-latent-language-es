@@ -42,9 +42,17 @@ def parse_passes_arg(spec: str) -> list[int]:
     return [int(x.strip()) for x in spec.split(",") if x.strip()]
 
 
-def run_smoke_test(model_id: str, df: pd.DataFrame, hf_token: str | None) -> dict:
-    """Verify Blackwell GPU, load model at P=3, and check wrapper vs native logits."""
-    gpu_name, vram_gb = verify_blackwell_gpu(min_vram_gb=32.0)
+def run_smoke_test(
+    model_id: str,
+    df: pd.DataFrame,
+    hf_token: str | None,
+    allow_non_blackwell: bool = False,
+) -> dict:
+    """Verify GPU, load model at P=3, and check wrapper vs native logits."""
+    gpu_name, vram_gb = verify_blackwell_gpu(
+        min_vram_gb=32.0,
+        allow_non_blackwell=allow_non_blackwell,
+    )
     print(f"[Smoke] transformers=={transformers.__version__}, torch=={torch.__version__}")
     t0 = time.time()
     model, tokenizer = load_looped_model_and_tokenizer(model_id, num_passes=3, hf_token=hf_token)
@@ -78,6 +86,11 @@ def main() -> None:
     parser.add_argument("--out-dir", default=".", help="Project root for results/ and figures/")
     parser.add_argument("--smoke-only", action="store_true", help="Run GPU check + P=3 verification only")
     parser.add_argument("--max-words", type=int, default=None, help="Optional subset size for quick tests")
+    parser.add_argument(
+        "--allow-non-blackwell",
+        action="store_true",
+        help="Override the Blackwell >=32GB GPU guard (e.g., for T4 High-RAM CPU offload tests).",
+    )
     args = parser.parse_args()
 
     norm_dir = normalize_direction(args.direction)
@@ -94,7 +107,7 @@ def main() -> None:
         df = df.iloc[: args.max_words].reset_index(drop=True)
 
     hf_token = get_hf_token()
-    smoke = run_smoke_test(args.model, df, hf_token)
+    smoke = run_smoke_test(args.model, df, hf_token, allow_non_blackwell=args.allow_non_blackwell)
     model = smoke.pop("model")
     tokenizer = smoke.pop("tokenizer")
     wrapper = smoke.pop("wrapper")
